@@ -1,16 +1,26 @@
-"""calendar_data.py — calendar integration. Stubbed by default (CALENDAR_PROVIDER=stub);
-swap in the real Google Calendar API once credentials are available. Booking is
-idempotent: the same (customer, start_iso) pair always resolves to the same
-`meetings` row instead of creating duplicates on a retried request.
+"""calendar_data.py — calendar integration. Two providers:
+  stub         fake event + RSVP link, default for local dev/testing.
+  hello_oscar  real scheduling via the Hello Oscar API (OSCAR_API_BASE_URL),
+               which takes a natural-language meeting request (day, start-end
+               time, location, attendee) and books it against a fixed
+               internal user_id.
+Booking is idempotent: the same (customer, start_iso) pair always resolves to
+the same `meetings` row instead of creating duplicates on a retried request.
 """
 import os
 import random
 import string
 import time
+from datetime import datetime, timedelta
 
+import httpx
 from postgrest.exceptions import APIError
 
 from app.db import get_client
+
+# Fixed internal Hello Oscar user this bot books meetings as — not
+# per-customer, per Sathvik's spec.
+OSCAR_USER_ID = 5
 
 # Empirically, a customer inserted moments earlier can still trip
 # meetings_customer_id_fkey on the very next request — the row shows up if you
@@ -25,6 +35,18 @@ FK_VIOLATION = "23503"
 CUSTOMER_FK_RETRY_DELAYS = (1.0, 2.0, 3.0)
 
 
+def _format_meeting_window(start_iso: str, duration_minutes: int) -> tuple[str, str, str]:
+    """Returns (day_name, start_human, end_human), e.g. ("Monday", "5 pm", "5:30 pm")."""
+    start = datetime.fromisoformat(start_iso)
+    end = start + timedelta(minutes=duration_minutes)
+
+    def fmt(dt: datetime) -> str:
+        text = dt.strftime("%I:%M %p").lstrip("0")  # "05:00 PM" -> "5:00 PM"
+        return text.replace(":00 ", " ").lower()  # "5:00 pm" -> "5 pm", else keep ":30"
+
+    return start.strftime("%A"), fmt(start), fmt(end)
+
+
 def book_meeting(
     title: str,
     start_iso: str,
@@ -32,6 +54,8 @@ def book_meeting(
     attendee_phone: str,
     customer_id: str,
     location: str | None = None,
+    business_name: str | None = None,
+    contact_person: str | None = None,
 ) -> dict:
     idempotency_key = f"{customer_id}:{start_iso}"
 
@@ -52,19 +76,50 @@ def book_meeting(
             "duration_minutes": duration_minutes,
             "rsvp_link": row["rsvp_link"],
             "location": row.get("location"),
+            "confirmation_message": row.get("confirmation_message"),
         }
 
     provider = os.environ.get("CALENDAR_PROVIDER", "stub")
+    confirmation_message = None
+
     if provider == "stub":
         fake_id = "evt_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
         rsvp_link = f"https://calendar.app.google/{fake_id}"
         print(f"[calendar:stub] booking \"{title}\" at {start_iso} for {duration_minutes}min (attendee {attendee_phone})")
+
+    elif provider == "hello_oscar":
+        day_name, start_human, end_human = _format_meeting_window(start_iso, duration_minutes)
+        who = (
+            f"{contact_person} from {business_name}"
+            if contact_person and business_name
+            else (business_name or contact_person or "the customer")
+        )
+        message = (
+            f"Schedule a meeting with Vijender on {day_name} {start_human} to {end_human}"
+            + (f" at {location}" if location else "")
+            + f". {who} is the one attending."
+        )
+
+        # Kept well under the Node relay's ~15s timeout on /webhook-sync — by
+        # the time this runs, 1-2 LLM calls have already eaten part of that
+        # budget, and the FK-retry loop below may still need its own seconds.
+        base_url = os.environ["OSCAR_API_BASE_URL"]
+        response = httpx.post(
+            f"{base_url}/chat",
+            json={"user_id": OSCAR_USER_ID, "message": message},
+            timeout=8.0,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if data.get("error"):
+            raise RuntimeError(f"Hello Oscar API error: {data['error']}")
+
+        confirmation_message = data.get("response")
+        # Hello Oscar doesn't return a calendar link — its own natural-language
+        # confirmation (above) is the record of what was booked.
+        rsvp_link = None
+
     else:
-        # --- Real Google Calendar integration goes here ---
-        # from googleapiclient.discovery import build
-        # service = build("calendar", "v3", credentials=creds)
-        # event = service.events().insert(calendarId="primary", body={...}).execute()
-        # rsvp_link = event["htmlLink"]
         raise NotImplementedError(f"CALENDAR_PROVIDER={provider} not implemented yet")
 
     payload = {
@@ -73,6 +128,7 @@ def book_meeting(
         "start_iso": start_iso,
         "title": title,
         "rsvp_link": rsvp_link,
+        "confirmation_message": confirmation_message,
         "status": "confirmed",
         "location": location,
     }
@@ -99,4 +155,5 @@ def book_meeting(
         "duration_minutes": duration_minutes,
         "rsvp_link": row["rsvp_link"],
         "location": row.get("location"),
+        "confirmation_message": row.get("confirmation_message"),
     }
