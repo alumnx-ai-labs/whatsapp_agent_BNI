@@ -42,6 +42,10 @@ async def handle_message(phone: str, text: str) -> str:
         reply = await _handle_location_confirm_reply(session, trimmed)
     elif session.state == State.ASK_LOCATION_DETAIL:
         reply = await _handle_location_detail_reply(session, trimmed)
+    elif session.state == State.CONFIRM_TIME:
+        # Final double-check: the customer has seen the full booking summary,
+        # and this reply decides whether we actually call the booking API.
+        reply = await _handle_final_confirmation(session, trimmed)
     else:
         set_state(session, State.START)
         reply = await _handle_start(session, trimmed)
@@ -147,7 +151,9 @@ async def _handle_location_confirm_reply(session: Session, text: str) -> str:
     affirmative = bool(re.search(r"\b(yes|sure|ok(ay)?|sounds good|works|yeah|yep|perfect|great)\b", text, re.I))
 
     if affirmative:
-        return await _finalize_booking(session)
+        # Location agreed — still show the full booking summary for a final
+        # double-check before anything hits the calendar.
+        return await _request_final_confirmation(session)
 
     # Not a "yes" — treat the reply as a different location instead.
     parsed = scheduling_agent.parse_location(text)
@@ -180,8 +186,9 @@ async def _process_parsed_location(session: Session, parsed: dict, fallback_prom
     session.proposed_location = parsed["location"]
 
     if parsed.get("is_remote"):
-        # Phone/video call — no physical address to ask for.
-        return await _finalize_booking(session)
+        # Phone/video call — no physical address to ask for. Still pause for
+        # the final yes/no before booking.
+        return await _request_final_confirmation(session)
 
     # An external physical venue (their office, a cafe, a named place) — ask
     # for enough detail to actually find it before locking it in.
@@ -193,10 +200,100 @@ async def _handle_location_detail_reply(session: Session, text: str) -> str:
     detail = text.strip()
     if detail:
         session.proposed_location = f"{session.proposed_location} ({detail})" if session.proposed_location else detail
-    return await _finalize_booking(session)
+    return await _request_final_confirmation(session)
+
+
+# ── Final double-check before booking ────────────────────────────────────
+# Every path that used to book straight away now stops here first: we echo
+# back the complete meeting details and only touch the calendar (the hello
+# Oscar tool-call → book_calendar_meeting) once the customer explicitly says
+# yes. Negatives are checked BEFORE affirmatives so replies like "not sure"
+# or "don't book it" don't trip the "sure"/"book" matches.
+_NEGATIVE_REPLY_RE = (
+    r"\b(no|nope|nah|not|never|cancel|changed?|reschedule|differen\w*|wrong|wait|later|hold off|don'?t|do not|can'?t|cannot|won'?t)\b"
+)
+_AFFIRMATIVE_REPLY_RE = (
+    r"\b(yes|yeah|yep|sure|ok(ay)?|confirm(ed)?|correct|right|go ahead|proceed|book( it)?|"
+    r"sounds good|works|perfect|great|looks good|final)\b"
+)
+# A reply that looks like a revised date/time ("make it friday 5pm") rather
+# than a plain yes/no — routed through the normal availability parser.
+_TIME_HINT_RE = (
+    r"\b(\d{1,2}(:\d{2})?\s*(am|pm)|tomorrow|today|day after|monday|tuesday|wednesday|thursday|"
+    r"friday|saturday|sunday|next week|weekend|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\b"
+)
+
+
+def _booking_summary_text(session: Session) -> str:
+    """Human-readable recap of everything collected so far — mirrors the
+    layout of the final ✅ confirmation built by scheduling_agent.confirm_and_book."""
+    business_name = (session.customer or {}).get("business_name") or ""
+    business_label = f" with {business_name}" if business_name and business_name.lower() != "their business" else ""
+    location_block = (
+        f"{session.proposed_location}\n{session.proposed_location_link}"
+        if session.proposed_location and session.proposed_location_link
+        else session.proposed_location
+    )
+    return (
+        f"📅 *Date & Time:* {session.proposed_time_human or session.proposed_time}\n"
+        f"💼 *Meeting:* Discovery Call{business_label}\n"
+        f"⏳ *Duration:* 30 minutes\n"
+        + (f"📍 *Location:* {location_block}\n\n" if location_block else "\n")
+    )
+
+
+async def _request_final_confirmation(session: Session) -> str:
+    """Shows the full proposed booking and asks for an explicit final yes/no
+    BEFORE calling the calendar-booking API. Moves the conversation to
+    State.CONFIRM_TIME; _handle_final_confirmation takes it from there."""
+    set_state(session, State.CONFIRM_TIME)
+    return (
+        "📋 *Almost done! Please double-check the meeting details:*\n\n"
+        + _booking_summary_text(session)
+        + "Shall I go ahead and confirm this meeting? (yes / no)"
+    )
+
+
+async def _handle_final_confirmation(session: Session, text: str) -> str:
+    if re.search(_NEGATIVE_REPLY_RE, text, re.I):
+        # Explicit no (or a request to change something) — do NOT book.
+        # Clear the proposals so they can suggest a fresh date/time/place,
+        # re-entering the normal flow at the availability step.
+        session.proposed_time = None
+        session.proposed_time_human = None
+        session.proposed_location = None
+        session.proposed_location_link = None
+        session.pending_availability_text = ""
+        set_state(session, State.PROPOSE_TIME)
+        return (
+            "No problem — nothing has been booked yet. Just share a new date and time "
+            "(and where you'd like to meet), and I'll set it up again."
+        )
+
+    if re.search(_AFFIRMATIVE_REPLY_RE, text, re.I):
+        # Confirmed — book via the calendar API and return the success
+        # message with the confirmed meeting details.
+        return await _finalize_booking(session)
+
+    # Neither clearly yes nor clearly no — maybe they're revising the plan
+    # (e.g. "actually make it Friday 5pm"). If it looks like a new date/time,
+    # run it through the regular availability parser; on success the flow
+    # continues normally from there, otherwise its usual clarification comes
+    # back. Anything else gets a gentle re-ask without losing the details.
+    if re.search(_TIME_HINT_RE, text, re.I):
+        return await _handle_availability_reply(session, text)
+
+    return (
+        "Sorry, just to be sure before I book 😊 — reply *yes* to confirm the meeting "
+        "as shown above, or *no* if you'd like a different date, time, or place."
+    )
 
 
 async def _finalize_booking(session: Session) -> str:
+    """Calls the calendar-booking API (via run_tool_call → hello Oscar's
+    book_calendar_meeting) and returns the success message with the confirmed
+    meeting details. Only ever reached AFTER the customer explicitly confirms
+    the summary shown in State.CONFIRM_TIME."""
     try:
         result = scheduling_agent.confirm_and_book(
             session.customer,
