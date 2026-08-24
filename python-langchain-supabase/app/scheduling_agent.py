@@ -110,20 +110,26 @@ def confirm_and_book(
     instruction = (
         f"Book a calendar meeting for business '{customer['business_name']}', "
         f"phone {customer['phone_number']}, customer_id {customer['customer_id']}, "
+        f"contact person '{customer.get('contact_person') or ''}', "
         f"starting at {iso}"
         + (f", meeting location: {location}." if location else ".")
     )
     event = run_tool_call(instruction)
 
-    business_name = customer.get("business_name") or ""
-    business_label = f" with {business_name}" if business_name and business_name.lower() != "their business" else ""
-    location_block = f"{location}\n{location_link}" if location and location_link else location
-    confirmation_text = (
-        "✅ *Meeting Confirmed!*\n\n"
-        f"📅 *Date & Time:* {human_readable or iso}\n"
-        f"💼 *Meeting:* Discovery Call{business_label}\n"
-        f"⏳ *Duration:* {event['duration_minutes']} minutes\n"
-        + (f"📍 *Location:* {location_block}\n\n" if location else "\n")
-        + "Looking forward to speaking with you!"
-    )
+    if event.get("confirmation_message"):
+        # A provider (e.g. Hello Oscar) already returned a complete, natural
+        # confirmation sentence — use it as-is instead of our generic template.
+        confirmation_text = event["confirmation_message"]
+    else:
+        business_name = customer.get("business_name") or ""
+        business_label = f" with {business_name}" if business_name and business_name.lower() != "their business" else ""
+        location_block = f"{location}\n{location_link}" if location and location_link else location
+        confirmation_text = (
+            "✅ *Meeting Confirmed!*\n\n"
+            f"📅 *Date & Time:* {human_readable or iso}\n"
+            f"💼 *Meeting:* Discovery Call{business_label}\n"
+            f"⏳ *Duration:* {event['duration_minutes']} minutes\n"
+            + (f"📍 *Location:* {location_block}\n\n" if location else "\n")
+            + "Looking forward to speaking with you!"
+        )
     return {"confirmation_text": confirmation_text, "event": event}
